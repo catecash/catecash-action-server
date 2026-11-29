@@ -1,0 +1,16 @@
+services:
+  action-server:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    environment:
+      EXPECTED_HOST: ${EXPECTED_HOST:?Set EXPECTED_HOST to the host's /etc/hostname value}
+    volumes:
+      - /etc/hostname:/host/etc/hostname:ro
+      - ./data:/data
+      - /run/catecash-actions:/run/catecash-actions
