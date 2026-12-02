@@ -11,6 +11,8 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -19,6 +21,70 @@ TABLE = "catecash_actions"
 MAX_BODY = 4096
 MAX_TTL = 30 * 24 * 3600
 MAX_RANGE_ADDRESSES = 65536
+HETZNER_API = "https://api.hetzner.cloud/v1"
+
+
+class HetznerError(Exception):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Hetzner API returned HTTP {status}")
+
+
+class HetznerUnavailable(Exception):
+    pass
+
+
+class HetznerCloud:
+    def __init__(self, token_file, opener=urllib.request.urlopen):
+        self.token_file = Path(token_file)
+        self.opener = opener
+
+    def request(self, method, path):
+        try:
+            token = self.token_file.read_text().strip()
+        except OSError as exc:
+            raise HetznerUnavailable("Hetzner API token file is unavailable") from exc
+        if not token:
+            raise HetznerUnavailable("Hetzner API token file is empty")
+        request = urllib.request.Request(
+            HETZNER_API + path,
+            data=b"{}" if method == "POST" else None,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            with self.opener(request, timeout=10) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise HetznerError(exc.code) from None
+
+    def servers(self):
+        servers = []
+        page = 1
+        while True:
+            result = self.request("GET", f"/servers?page={page}&per_page=50")
+            servers.extend({
+                "id": server["id"], "name": server["name"], "status": server["status"],
+                "ipv4": (server.get("public_net", {}).get("ipv4") or {}).get("ip"),
+            } for server in result["servers"])
+            next_page = result.get("meta", {}).get("pagination", {}).get("next_page")
+            if not next_page:
+                return sorted(servers, key=lambda server: server["name"])
+            page = next_page
+
+    def reboot(self, payload):
+        if (not isinstance(payload, dict) or set(payload) != {"server_id", "name"}
+                or type(payload["server_id"]) is not int or payload["server_id"] < 1
+                or not isinstance(payload["name"], str) or not payload["name"]):
+            raise ValueError("body must contain a positive integer server_id and nonempty name")
+        server_id = payload["server_id"]
+        server = self.request("GET", f"/servers/{server_id}")["server"]
+        if server["name"] != payload["name"]:
+            raise ValueError("server name does not match the selected ID")
+        result = self.request("POST", f"/servers/{server_id}/actions/reboot")
+        action = result["action"]
+        return {"server_id": server_id, "name": server["name"],
+                "action_id": action["id"], "status": action["status"]}
 
 
 def parse_target(value):
@@ -204,6 +270,11 @@ class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/v1/servers":
+            try:
+                return self.reply(200, {"servers": self.server.hetzner.servers()})
+            except (OSError, ValueError, HetznerError, HetznerUnavailable) as exc:
+                return self.hetzner_error(exc)
         if self.path != "/v1/blocks":
             return self.reply(404, {"error": "not found"})
         try:
@@ -213,18 +284,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         action = self.path.removeprefix("/v1/")
-        if self.path not in ("/v1/block", "/v1/temp-block", "/v1/unblock"):
+        if self.path not in ("/v1/block", "/v1/temp-block", "/v1/unblock", "/v1/reboot"):
             return self.reply(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length < 1 or length > MAX_BODY:
                 raise ValueError("invalid body length")
             payload = json.loads(self.rfile.read(length))
+            if action == "reboot":
+                return self.reply(202, self.server.hetzner.reboot(payload))
             self.reply(200, self.server.actions.apply(action, payload))
         except (ValueError, json.JSONDecodeError) as exc:
             self.reply(400, {"error": str(exc)})
-        except (OSError, subprocess.CalledProcessError) as exc:
+        except (OSError, subprocess.CalledProcessError, HetznerUnavailable) as exc:
+            if action == "reboot":
+                return self.hetzner_error(exc)
             self.reply(500, {"error": "firewall operation failed", "detail": str(exc)})
+        except HetznerError as exc:
+            self.hetzner_error(exc)
+
+    def hetzner_error(self, exc):
+        if isinstance(exc, HetznerError):
+            return self.reply(502, {"error": "Hetzner API request failed", "upstream_status": exc.status})
+        return self.reply(503, {"error": "Hetzner API is unavailable"})
 
     def reply(self, code, data):
         body = json.dumps(data).encode()
@@ -258,6 +340,7 @@ def serve(args):
         socket_path.unlink()
     with UnixServer(str(socket_path), Handler) as server:
         server.actions = actions
+        server.hetzner = HetznerCloud(args.hetzner_token_file)
         os.chmod(socket_path, 0o600)
         def reap():
             while True:
@@ -280,4 +363,5 @@ if __name__ == "__main__":
     parser.add_argument("--socket", default="/run/catecash-actions/action.sock")
     parser.add_argument("--host-name-file", default="/host/etc/hostname")
     parser.add_argument("--expected-host", default=os.environ.get("EXPECTED_HOST", ""))
+    parser.add_argument("--hetzner-token-file", default="/run/secrets/hetzner_api_key")
     serve(parser.parse_args())

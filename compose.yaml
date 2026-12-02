@@ -10,7 +10,12 @@ services:
     pids_limit: 64
     environment:
       EXPECTED_HOST: ${EXPECTED_HOST:?Set EXPECTED_HOST to the host's /etc/hostname value}
+    secrets:
+      - hetzner_api_key
     volumes:
       - /etc/hostname:/host/etc/hostname:ro
       - ./data:/data
       - /run/catecash-actions:/run/catecash-actions
+secrets:
+  hetzner_api_key:
+    file: ${HETZNER_API_KEY_FILE:?Set HETZNER_API_KEY_FILE to a root-restricted token file outside this repository}

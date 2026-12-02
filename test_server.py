@@ -1,11 +1,13 @@
 import tempfile
 import http.client
+import io
 import json
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 
-from server import Actions, Handler, NftBackend, UnixServer, merged_networks, parse_target
+from server import Actions, Handler, HetznerCloud, HetznerError, HetznerUnavailable, NftBackend, UnixServer, merged_networks, parse_target
 
 
 class FakeBackend:
@@ -133,6 +135,61 @@ class NftBackendTest(unittest.TestCase):
         self.assertIn("flush set inet catecash_actions blocked_v4", script)
         self.assertEqual(script.count("add element"), 1)
         self.assertIn("{ 79.117.0.0/16 }", script)
+
+
+class HetznerCloudTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.token_file = Path(self.tmp.name) / "token"
+        self.token_file.write_text("test-token\n")
+        self.calls = []
+
+        def opener(request, timeout):
+            self.calls.append((request.get_method(), request.full_url, request.get_header("Authorization"), timeout))
+            if request.full_url.endswith("page=1&per_page=50"):
+                value = {"servers": [{"id": 2, "name": "zed", "status": "running", "public_net": {"ipv4": {"ip": "1.2.3.4"}}}],
+                         "meta": {"pagination": {"next_page": 2}}}
+            elif request.full_url.endswith("page=2&per_page=50"):
+                value = {"servers": [{"id": 1, "name": "alpha", "status": "off", "public_net": {"ipv4": None}}],
+                         "meta": {"pagination": {"next_page": None}}}
+            elif request.full_url.endswith("/servers/2/actions/reboot"):
+                value = {"action": {"id": 99, "status": "running"}}
+            else:
+                value = {"server": {"id": 2, "name": "zed"}}
+            return io.BytesIO(json.dumps(value).encode())
+
+        self.cloud = HetznerCloud(self.token_file, opener)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_list_and_reboot_requires_matching_name(self):
+        self.assertEqual([server["name"] for server in self.cloud.servers()], ["alpha", "zed"])
+        self.assertEqual(self.cloud.reboot({"server_id": 2, "name": "zed"}),
+                         {"server_id": 2, "name": "zed", "action_id": 99, "status": "running"})
+        self.assertEqual(self.calls[-1][0], "POST")
+        self.assertTrue(all(call[2] == "Bearer test-token" and call[3] == 10 for call in self.calls))
+        count = len(self.calls)
+        with self.assertRaisesRegex(ValueError, "name does not match"):
+            self.cloud.reboot({"server_id": 2, "name": "wrong"})
+        self.assertEqual(len(self.calls), count + 1)  # The mismatch never sends a reboot.
+        for payload in ({"server_id": True, "name": "zed"}, {"server_id": 2}, {"server_id": -1, "name": "zed"}):
+            with self.assertRaises(ValueError):
+                self.cloud.reboot(payload)
+
+    def test_missing_token_and_upstream_error(self):
+        self.token_file.unlink()
+        with self.assertRaises(HetznerUnavailable):
+            self.cloud.servers()
+        self.token_file.write_text("test-token")
+
+        def fail(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 423, "Locked", {}, None)
+
+        self.cloud.opener = fail
+        with self.assertRaises(HetznerError) as error:
+            self.cloud.reboot({"server_id": 2, "name": "zed"})
+        self.assertEqual(error.exception.status, 423)
 
 
 if __name__ == "__main__":
